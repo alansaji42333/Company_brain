@@ -96,6 +96,11 @@ def _read_static(filename: str) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_config()
+    from app.log_redaction import install_callback_query_redaction
+
+    # Access logs must never carry the OAuth callback's code/state query
+    # values (see app/log_redaction.py; README documents reverse-proxy duty).
+    install_callback_query_redaction()
     from app.embeddings import _get_ef
     _get_ef()
 
@@ -147,6 +152,17 @@ def index():
 
 @app.get("/skills-page", response_class=HTMLResponse)
 def skills_page():
+    return index()
+
+
+@app.get("/connectors", response_class=HTMLResponse)
+def connectors_page():
+    """SPA shell at the exact OAuth return route.
+
+    Drive OAuth callbacks 302 to `FRONTEND_URL/connectors?drive=connected`
+    (or ?drive=error&reason=...), so the backend must serve the SPA at that
+    precise path. No catch-all here: unknown API paths keep their 404s.
+    """
     return index()
 
 

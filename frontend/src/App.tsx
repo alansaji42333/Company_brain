@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useAuth0 } from "@auth0/auth0-react";
 import ChatPage from "./pages/ChatPage";
 import SkillsPage from "./pages/SkillsPage";
+import ConnectorsPage from "./pages/ConnectorsPage";
 import {
   api,
   getActiveOrgId,
@@ -12,7 +13,7 @@ import {
 } from "./api/client";
 import { AUTH0_CONFIGURED } from "./auth/config";
 
-type Page = "chat" | "skills";
+type Page = "chat" | "skills" | "connectors";
 
 export default function App() {
   // Stable mode split: the Auth0 tree and the dev (paste-token) tree never
@@ -177,13 +178,21 @@ function Shell({
   onSignOut: () => void;
   activeOrgKey?: string;
 }) {
-  const [page, setPage] = useState<Page>("chat");
+  const [page, setPage] = useState<Page>(
+    // Deep-link init: the Drive OAuth callback returns the browser to
+    // /connectors?drive=... and the backend serves the SPA shell at that
+    // route, so navigation starts there instead of defaulting to chat.
+    window.location.pathname === "/connectors" ? "connectors" : "chat",
+  );
   return (
     <div style={{ maxWidth: 960, margin: "0 auto", padding: 20 }}>
       <nav style={{ marginBottom: 20, display: "flex", gap: 16, alignItems: "center" }}>
         <strong>Company Brain</strong>
         <button onClick={() => setPage("chat")} style={navBtn(page === "chat")}>Chat</button>
         <button onClick={() => setPage("skills")} style={navBtn(page === "skills")}>Skills</button>
+        {me && (
+          <button onClick={() => setPage("connectors")} style={navBtn(page === "connectors")}>Connectors</button>
+        )}
         {me && (
           <span style={{ color: "#666", fontSize: 14 }}>
             {me.name} · {me.role}
@@ -211,7 +220,13 @@ function Shell({
         </button>
       </nav>
       <div key={activeOrgKey}>
-        {page === "chat" ? <ChatPage /> : <SkillsPage />}
+        {page === "chat" ? (
+          <ChatPage />
+        ) : page === "connectors" && me ? (
+          <ConnectorsPage me={me} />
+        ) : (
+          <SkillsPage />
+        )}
       </div>
     </div>
   );
