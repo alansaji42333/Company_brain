@@ -296,9 +296,9 @@ async def create_organization(
         raise HTTPException(status_code=409, detail=str(e))
     await db.commit()
     return {
-        "id": org.id,
-        "name": org.name,
-        "slug": org.slug,
+        "id": org["id"],
+        "name": org["name"],
+        "slug": org["slug"],
         "role": ROLE_ADMIN,
     }
 
