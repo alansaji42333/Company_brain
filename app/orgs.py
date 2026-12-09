@@ -109,7 +109,7 @@ async def resolve_auth_context(
 # --- org CRUD -------------------------------------------------------------
 
 async def create_org(
-    db: AsyncSession, name: str, slug: str | None, owner_user_id: str
+    db: AsyncSession, name: str, slug: str | None = None, *, owner_user_id: str
 ) -> dict:
     """Create an organization; the caller becomes its admin."""
     org_id = f"org_{uuid.uuid4().hex[:12]}"
