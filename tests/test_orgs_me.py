@@ -88,7 +88,7 @@ def test_brand_new_user_gets_personal_org(api):
     assert body["user_id"] == "brand_new_user"
     assert body["role"] == "admin"
     assert body["slug"].startswith("personal-")
-    assert "brand_new_user" in body["name"]
+    assert body["name"] == "My workspace"
 
     # It is a real, persisted membership — visible in the switcher list.
     res = client.get("/api/v1/orgs", headers=headers)
