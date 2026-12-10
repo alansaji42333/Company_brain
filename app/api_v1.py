@@ -608,13 +608,21 @@ async def verify_drive_connector(
                 status_code=404,
                 detail="The configured Drive folder was not found or this account cannot see it.",
             ) from None
-        logger.warning("Drive verify rejected for org %s (http_status=%s)", org_id, e.resp.status)
+        logger.warning(
+            "Drive verify rejected for org %s (http_status=%s)",
+            org_id,
+            getattr(e.resp, "status", None),
+        )
         raise HTTPException(
             status_code=400,
             detail="Drive rejected the verification request. Reconnect Google Drive and try again.",
         ) from None
-    except Exception:
-        logger.warning("Drive verify failed for org %s (reason=drive_api)", org_id)
+    except Exception as e:
+        logger.warning(
+            "Drive verify failed for org %s (reason=drive_api, exc_type=%s)",
+            org_id,
+            type(e).__name__,
+        )
         raise HTTPException(
             status_code=400,
             detail="Drive rejected the verification request. Reconnect Google Drive and try again.",
