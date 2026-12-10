@@ -94,6 +94,7 @@ async def get_or_create_personal_org(
         ):
             org.name = _personal_org_name(display_name)
             await db.flush()
+            await db.commit()
         return AuthContext(user_id=user_id, org_id=org_id, role=membership.role)
 
     db.add(Organization(

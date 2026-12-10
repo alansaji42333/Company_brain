@@ -109,6 +109,38 @@ def test_heal_legacy_placeholder_name_on_next_resolve(org_db):
     assert org.name == "Ashaz's workspace"
 
 
+def test_heal_legacy_placeholder_persists_in_fresh_session(org_db):
+    """Rename on resolve must commit — not only update the in-memory instance."""
+    factory = org_db
+    user = "persist-heal-user"
+    org_id = personal_org_id(user)
+
+    async def _run():
+        from app.database import Membership, Organization
+        from app.orgs import ROLE_ADMIN
+
+        async with factory() as db:
+            db.add(
+                Organization(
+                    id=org_id,
+                    name=f"{user}'s workspace",
+                    slug=personal_org_slug(user),
+                )
+            )
+            db.add(Membership(org_id=org_id, user_id=user, role=ROLE_ADMIN))
+            await db.commit()
+
+        async with factory() as db:
+            await get_or_create_personal_org(db, user, display_name="Ashaz")
+
+        async with factory() as db:
+            org = await get_organization(db, org_id)
+            assert org is not None
+            assert org.name == "Ashaz's workspace"
+
+    asyncio.run(_run())
+
+
 def test_custom_org_name_not_renamed(org_db):
     factory = org_db
     user = "user-custom-name"
