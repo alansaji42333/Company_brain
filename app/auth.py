@@ -1,16 +1,14 @@
 """Authentication helpers.
 
-Two modes are supported, controlled by config:
-- Shared-secret HS256 JWTs (dev / fallback) when JWT_SECRET is set and AUTH0_ENABLED is false.
-- Auth0 RS256 JWTs verified against the tenant's JWKS endpoint when AUTH0_ENABLED is true.
-
-Both modes resolve a `user_id` (the JWT `sub` claim). Organization resolution
+Identity providers (see config): Auth0 RS256, Google ID tokens (RS256),
+or shared-secret HS256 for local dev/tests. Each verifies the bearer token
+and yields a `user_id` from the `sub` claim. Organization resolution
 happens in app.orgs.resolve_auth_context, which verifies a real membership so
 a JWT `org_id` claim (or X-Org-Id header) is never trusted on its own.
 """
-import logging
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 from jose import JWTError, jwt
@@ -20,13 +18,16 @@ from app.config import (
     AUTH0_DOMAIN,
     AUTH0_ENABLED,
     AUTH0_JWKS_CACHE_TTL,
+    GOOGLE_CLIENT_ID,
     JWT_ALGORITHM,
     JWT_SECRET,
 )
 
-logger = logging.getLogger(__name__)
+_GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+_GOOGLE_ISSUERS = frozenset({"https://accounts.google.com", "accounts.google.com"})
 
-_jwks_cache: dict = {"fetched_at": 0.0, "keys": []}
+_auth0_jwks_cache: dict = {"fetched_at": 0.0, "keys": []}
+_google_jwks_cache: dict = {"fetched_at": 0.0, "keys": []}
 
 
 @dataclass(frozen=True)
@@ -44,26 +45,34 @@ class AuthError(Exception):
         self.status_code = status_code
 
 
-def _jwks_url() -> str:
+def _auth0_jwks_url() -> str:
     return f"https://{AUTH0_DOMAIN}/.well-known/jwks.json"
 
 
-def _fetch_jwks() -> list[dict]:
+def _fetch_jwks(url: str, cache: dict, *, provider: str) -> list[dict]:
     now = time.time()
-    if _jwks_cache["keys"] and (now - _jwks_cache["fetched_at"]) < AUTH0_JWKS_CACHE_TTL:
-        return _jwks_cache["keys"]
+    if cache["keys"] and (now - cache["fetched_at"]) < AUTH0_JWKS_CACHE_TTL:
+        return cache["keys"]
     try:
-        resp = httpx.get(_jwks_url(), timeout=10.0)
+        resp = httpx.get(url, timeout=10.0)
         resp.raise_for_status()
     except Exception as e:
-        raise AuthError(f"Unable to fetch Auth0 JWKS: {e}", 503)
+        raise AuthError(f"Unable to fetch {provider} JWKS: {e}", 503)
     keys = resp.json().get("keys", [])
-    _jwks_cache["fetched_at"] = now
-    _jwks_cache["keys"] = keys
+    cache["fetched_at"] = now
+    cache["keys"] = keys
     return keys
 
 
-def _verify_auth0_token(token: str) -> dict:
+def _verify_rs256_jwks_token(
+    token: str,
+    *,
+    jwks_url: str,
+    cache: dict,
+    provider: str,
+    audience: str | None,
+    issuer: str | list[str],
+) -> dict:
     try:
         unverified_header = jwt.get_unverified_header(token)
     except JWTError:
@@ -71,8 +80,8 @@ def _verify_auth0_token(token: str) -> dict:
 
     kid = unverified_header.get("kid")
     if not kid:
-        raise AuthError("Token missing 'kid' header — not an Auth0-issued token")
-    keys = _fetch_jwks()
+        raise AuthError(f"Token missing 'kid' header — not a {provider} token")
+    keys = _fetch_jwks(jwks_url, cache, provider=provider)
     signing_key = next((k for k in keys if k.get("kid") == kid), None)
     if signing_key is None:
         raise AuthError("Signing key not found in JWKS", 401)
@@ -82,16 +91,39 @@ def _verify_auth0_token(token: str) -> dict:
             token,
             signing_key,
             algorithms=["RS256"],
-            audience=AUTH0_AUDIENCE if AUTH0_AUDIENCE else None,
-            issuer=f"https://{AUTH0_DOMAIN}/",
+            audience=audience if audience else None,
+            issuer=issuer,
         )
     except JWTError as e:
-        raise AuthError(f"Invalid Auth0 token: {e}")
+        raise AuthError(f"Invalid {provider} token: {e}")
 
-    user_id = payload.get("sub")
-    if not user_id:
+    if not payload.get("sub"):
         raise AuthError("Token missing 'sub' claim")
     return payload
+
+
+def _verify_auth0_token(token: str) -> dict:
+    return _verify_rs256_jwks_token(
+        token,
+        jwks_url=_auth0_jwks_url(),
+        cache=_auth0_jwks_cache,
+        provider="Auth0",
+        audience=AUTH0_AUDIENCE if AUTH0_AUDIENCE else None,
+        issuer=f"https://{AUTH0_DOMAIN}/",
+    )
+
+
+def _verify_google_token(token: str) -> dict:
+    if not GOOGLE_CLIENT_ID:
+        raise AuthError("Google Sign-In is not configured", 500)
+    return _verify_rs256_jwks_token(
+        token,
+        jwks_url=_GOOGLE_CERTS_URL,
+        cache=_google_jwks_cache,
+        provider="Google",
+        audience=GOOGLE_CLIENT_ID,
+        issuer=list(_GOOGLE_ISSUERS),
+    )
 
 
 def _verify_shared_secret_token(token: str) -> dict:
@@ -101,30 +133,41 @@ def _verify_shared_secret_token(token: str) -> dict:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
     except JWTError:
         raise AuthError("Invalid or expired token")
-    user_id = payload.get("sub")
-    if not user_id:
+    if not payload.get("sub"):
         raise AuthError("Token missing 'sub' claim")
     return payload
+
+
+def _route_verifier(token: str) -> Callable[[str], dict]:
+    """Pick exactly one verifier from unverified header/claims (routing only)."""
+    try:
+        header = jwt.get_unverified_header(token)
+        claims = jwt.get_unverified_claims(token)
+    except JWTError:
+        raise AuthError("Malformed token")
+
+    alg = header.get("alg", "")
+    iss = claims.get("iss", "")
+
+    if AUTH0_ENABLED:
+        return _verify_auth0_token
+    if alg == JWT_ALGORITHM and JWT_SECRET:
+        return _verify_shared_secret_token
+    if GOOGLE_CLIENT_ID and iss in _GOOGLE_ISSUERS:
+        return _verify_google_token
+    raise AuthError("Invalid or unsupported token")
 
 
 def _decode_payload(token: str) -> dict:
     """Verify a token and return its full claims payload (never trusts them)."""
     if not token:
         raise AuthError("Empty token")
-    if AUTH0_ENABLED:
-        return _verify_auth0_token(token)
-    if JWT_SECRET:
-        return _verify_shared_secret_token(token)
-    logger.warning("No auth provider configured — treating raw token as user_id (dev mode)")
-    return {"sub": token}
+    verifier = _route_verifier(token)
+    return verifier(token)
 
 
 def verify_token(token: str) -> str:
-    """Verify a bearer token and return the user_id.
-
-    Auth0 is used when enabled; otherwise falls back to HS256 shared-secret mode.
-    If neither is configured, the raw token is treated as the user_id (dev only).
-    """
+    """Verify a bearer token and return the user_id."""
     return str(_decode_payload(token).get("sub") or "")
 
 

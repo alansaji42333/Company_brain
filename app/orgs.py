@@ -69,16 +69,37 @@ async def get_organization_by_slug(db: AsyncSession, slug: str) -> Organization 
     return result.scalar_one_or_none()
 
 
-async def get_or_create_personal_org(db: AsyncSession, user_id: str) -> AuthContext:
+def _legacy_personal_org_placeholder_name(user_id: str) -> str:
+    return f"{user_id}'s workspace"
+
+
+def _personal_org_name(display_name: str | None) -> str:
+    if display_name:
+        return f"{display_name}'s workspace"
+    return "My workspace"
+
+
+async def get_or_create_personal_org(
+    db: AsyncSession, user_id: str, display_name: str | None = None
+) -> AuthContext:
     """Return the user's personal-org AuthContext, creating it if absent."""
     org_id = personal_org_id(user_id)
     membership = await get_membership(db, org_id, user_id)
     if membership is not None:
+        org = await get_organization(db, org_id)
+        if (
+            org is not None
+            and display_name
+            and org.name == _legacy_personal_org_placeholder_name(user_id)
+        ):
+            org.name = _personal_org_name(display_name)
+            await db.flush()
+            await db.commit()
         return AuthContext(user_id=user_id, org_id=org_id, role=membership.role)
 
     db.add(Organization(
         id=org_id,
-        name=f"{user_id}'s workspace",
+        name=_personal_org_name(display_name),
         slug=personal_org_slug(user_id),
     ))
     db.add(Membership(org_id=org_id, user_id=user_id, role=ROLE_ADMIN))
@@ -88,7 +109,11 @@ async def get_or_create_personal_org(db: AsyncSession, user_id: str) -> AuthCont
 
 
 async def resolve_auth_context(
-    db: AsyncSession, user_id: str, org_candidate: str | None = None
+    db: AsyncSession,
+    user_id: str,
+    org_candidate: str | None = None,
+    *,
+    display_name: str | None = None,
 ) -> AuthContext:
     """Resolve the AuthContext for a verified user_id.
 
@@ -103,7 +128,7 @@ async def resolve_auth_context(
                 f"You are not a member of organization {org_candidate}", 403
             )
         return AuthContext(user_id=user_id, org_id=org_candidate, role=membership.role)
-    return await get_or_create_personal_org(db, user_id)
+    return await get_or_create_personal_org(db, user_id, display_name)
 
 
 # --- org CRUD -------------------------------------------------------------
