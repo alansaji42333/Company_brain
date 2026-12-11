@@ -339,6 +339,16 @@ export const api = {
     request<{ authorize_url: string }>(
       `/orgs/${encodeURIComponent(orgId)}/connectors/drive/oauth/start?folder_id=${encodeURIComponent(folderId)}`,
     ),
+  // Drive verify (admin only): probes the saved connector against Drive; stores nothing.
+  verifyDriveConnector: (orgId: string) =>
+    request<{
+      connected: true;
+      folder_name: string;
+      file_count: number;
+      file_names: string[];
+      has_more: boolean;
+      scopes: string[];
+    }>(`/orgs/${encodeURIComponent(orgId)}/connectors/drive/verify`, { method: "POST" }),
   // Skills
   listSkills: () => request<{ skills: SkillSummary[] }>("/skills"),
   getSkill: (id: string) => request<SkillDetail>(`/skills/${id}`),

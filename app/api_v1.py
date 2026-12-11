@@ -544,6 +544,100 @@ async def put_drive_connector(
     return {"org_id": org_id, "source": "drive", "configured": True}
 
 
+@router.post("/orgs/{org_id}/connectors/drive/verify")
+async def verify_drive_connector(
+    org_id: str,
+    db: AsyncSession = Depends(get_db),
+    ctx: AuthContext = Depends(require_admin),
+):
+    """Check the org's saved Drive connector against the real Drive API.
+
+    Admin + membership only. Reads the stored connector row only (never legacy
+    env credentials). Stores nothing; token material is never logged or echoed.
+    """
+    _require_member_of(ctx, org_id)
+    org = await get_organization(db, org_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    from app import connectors, drive_ingest
+    from app import google_auth as google_auth_boundary
+    from googleapiclient.errors import HttpError
+
+    try:
+        config = await connectors.get_connector(db, org_id, "drive")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+
+    if config is None:
+        raise HTTPException(
+            status_code=409,
+            detail="No Drive connector is saved for this organization.",
+        )
+
+    folder_id = config.get("folder_id") or ""
+    token_json = config.get("token_json") or {}
+    scopes = token_json.get("scopes") if isinstance(token_json.get("scopes"), list) else []
+    scopes = [s for s in scopes if isinstance(s, str)]
+
+    try:
+        credentials = google_auth_boundary.get_credentials(
+            credentials_json=config.get("credentials_json"),
+            token_dict=token_json,
+            on_token_refresh=None,
+        )
+    except RuntimeError:
+        logger.warning("Drive verify failed for org %s (reason=token_refresh)", org_id)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Could not refresh the org's stored Google Drive token — the "
+                "connection has likely been revoked or expired. Ask an org admin "
+                "to reconnect Drive (re-save the Drive connector)."
+            ),
+        ) from None
+
+    try:
+        service = drive_ingest.get_drive_service(credentials)
+        folder_name, file_count, file_names, has_more = drive_ingest.probe_drive_folder(
+            service, folder_id
+        )
+    except HttpError as e:
+        if int(getattr(e.resp, "status", 0) or 0) == 404:
+            raise HTTPException(
+                status_code=404,
+                detail="The configured Drive folder was not found or this account cannot see it.",
+            ) from None
+        logger.warning(
+            "Drive verify rejected for org %s (http_status=%s)",
+            org_id,
+            getattr(e.resp, "status", None),
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Drive rejected the verification request. Reconnect Google Drive and try again.",
+        ) from None
+    except Exception as e:
+        logger.warning(
+            "Drive verify failed for org %s (reason=drive_api, exc_type=%s)",
+            org_id,
+            type(e).__name__,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Drive rejected the verification request. Reconnect Google Drive and try again.",
+        ) from None
+
+    return {
+        "connected": True,
+        "folder_name": folder_name,
+        "file_count": file_count,
+        "file_names": file_names,
+        "has_more": has_more,
+        "scopes": scopes,
+    }
+
+
 # --- Drive OAuth self-serve onboarding --------------------------------------
 # The browser flow for org admins: start → Google consent → callback.
 # The callback is ORG-LESS (one deployment-level GOOGLE_OAUTH_REDIRECT_URI

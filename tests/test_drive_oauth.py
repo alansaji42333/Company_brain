@@ -14,6 +14,8 @@ Covers:
   cookie cleared on every terminal outcome; only short safe reason codes.
 - Slack test-and-list endpoint (Slack SDK faked): channels for a valid
   token, clear error for an invalid one, admin required, nothing stored.
+- Drive verify endpoint (Drive API faked): saved-connector probe, isolation,
+  no token leakage, verify does not mutate the stored row.
 """
 import asyncio
 from typing import ClassVar
@@ -855,3 +857,316 @@ def test_slack_test_requires_admin(oauth_env, fake_slack):
     )
     assert res.status_code == 403
     assert fake_slack.instances == []
+
+
+# --- Drive verify endpoint ----------------------------------------------------
+
+SENTINEL_REFRESH = "1//SENTINEL_DRIVE_VERIFY_REFRESH_TOKEN_DO_NOT_LEAK"
+
+
+def _drive_verify_path(org: str) -> str:
+    return f"/api/v1/orgs/{org}/connectors/drive/verify"
+
+
+def _drive_stored_config(folder_id: str = "F-folder") -> dict:
+    return {
+        "folder_id": folder_id,
+        "credentials_json": {
+            "client_id": "oauth-client-id",
+            "client_secret": "oauth-client-secret",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        },
+        "token_json": {
+            "token": "ya29.access-token-for-verify-tests",
+            "refresh_token": SENTINEL_REFRESH,
+            "scopes": ["https://www.googleapis.com/auth/drive.readonly"],
+        },
+    }
+
+
+async def _seed_drive_connector(session_factory, org: str, owner: str = "admin1", config: dict | None = None):
+    from app import connectors
+
+    async with session_factory() as db:
+        await connectors.set_connector(db, org, "drive", config or _drive_stored_config(), owner)
+        await db.commit()
+
+
+async def _drive_connector_snapshot(session_factory, org: str):
+    from app import connectors
+    from app.database import OrgConnectorConfig
+
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                select(OrgConnectorConfig).where(
+                    OrgConnectorConfig.org_id == org,
+                    OrgConnectorConfig.source == "drive",
+                )
+            )
+        ).scalar_one()
+        token_json = (await connectors.get_connector(db, org, "drive"))["token_json"]
+        return row.config_encrypted, row.updated_at, token_json
+
+
+class _FakeDriveFilesRequest:
+    def __init__(self, service: "_FakeDriveService", op: str, kwargs: dict):
+        self._service = service
+        self._op = op
+        self._kwargs = kwargs
+
+    def execute(self):
+        return self._service._execute(self._op, self._kwargs)
+
+
+class _FakeDriveService:
+    instances: ClassVar[list] = []
+
+    def __init__(self):
+        _FakeDriveService.instances.append(self)
+        self.get_calls: list[dict] = []
+        self.list_calls: list[dict] = []
+        self.folder_name = "Finance"
+        self.list_result: dict = {
+            "files": [{"name": "a.pdf"}, {"name": "b.docx"}],
+            "nextPageToken": None,
+        }
+        self.get_error: Exception | None = None
+
+    def files(self):
+        return self
+
+    def get(self, **kwargs):
+        self.get_calls.append(kwargs)
+        return _FakeDriveFilesRequest(self, "get", kwargs)
+
+    def list(self, **kwargs):
+        self.list_calls.append(kwargs)
+        return _FakeDriveFilesRequest(self, "list", kwargs)
+
+    def _execute(self, op: str, kwargs: dict):
+        if op == "get":
+            if self.get_error is not None:
+                raise self.get_error
+            return {"id": kwargs.get("fileId"), "name": self.folder_name}
+        if op == "list":
+            return dict(self.list_result)
+        raise AssertionError(f"unexpected op {op!r}")
+
+
+def _http_error(status: int) -> Exception:
+    from googleapiclient.errors import HttpError
+
+    class _Resp:
+        pass
+
+    resp = _Resp()
+    resp.status = status
+    resp.reason = "error"
+    return HttpError(resp, b"error")
+
+
+@pytest.fixture
+def fake_drive(monkeypatch):
+    _FakeDriveService.instances = []
+
+    def _fake_get_drive_service(credentials=None):
+        return _FakeDriveService()
+
+    import app.drive_ingest as drive_ingest
+
+    monkeypatch.setattr(drive_ingest, "get_drive_service", _fake_get_drive_service)
+    return _FakeDriveService
+
+
+def test_drive_verify_success(oauth_env, fake_drive, monkeypatch):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+
+    creds_calls: list[dict] = []
+
+    def fake_get_credentials(credentials_json=None, token_dict=None, on_token_refresh=None):
+        creds_calls.append({"token_dict": token_dict, "on_token_refresh": on_token_refresh})
+        return object()
+
+    import app.google_auth as google_auth
+
+    monkeypatch.setattr(google_auth, "get_credentials", fake_get_credentials)
+
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body == {
+        "connected": True,
+        "folder_name": "Finance",
+        "file_count": 2,
+        "file_names": ["a.pdf", "b.docx"],
+        "has_more": False,
+        "scopes": ["https://www.googleapis.com/auth/drive.readonly"],
+    }
+    assert len(fake_drive.instances) == 1
+    svc = fake_drive.instances[0]
+    assert svc.get_calls == [{"fileId": "F-folder", "fields": "id,name"}]
+    assert len(svc.list_calls) == 1
+    assert svc.list_calls[0]["pageSize"] == 5
+    assert svc.list_calls[0]["fields"] == "nextPageToken, files(name)"
+    assert "'F-folder' in parents" in svc.list_calls[0]["q"]
+    assert creds_calls[0]["on_token_refresh"] is None
+    assert SENTINEL_REFRESH not in res.text
+
+
+def test_drive_verify_no_saved_connector_409(oauth_env, fake_drive):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 409, res.text
+    assert fake_drive.instances == []
+
+
+def test_drive_verify_dead_refresh_token_400(oauth_env, fake_drive, monkeypatch):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+
+    msg = (
+        "Could not refresh the org's stored Google Drive token — the "
+        "connection has likely been revoked or expired. Ask an org admin "
+        "to reconnect Drive (re-save the Drive connector)."
+    )
+    import app.google_auth as google_auth
+
+    monkeypatch.setattr(
+        google_auth,
+        "get_credentials",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError(msg)),
+    )
+
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 400
+    assert res.json()["detail"] == msg
+    assert fake_drive.instances == []
+    assert SENTINEL_REFRESH not in res.text
+
+
+def test_drive_verify_folder_not_found_404(oauth_env, fake_drive, monkeypatch):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+
+    import app.google_auth as google_auth
+
+    monkeypatch.setattr(google_auth, "get_credentials", lambda **kwargs: object())
+
+    def _fake_get_drive_service(credentials=None):
+        svc = _FakeDriveService()
+        svc.get_error = _http_error(404)
+        return svc
+
+    import app.drive_ingest as drive_ingest
+
+    monkeypatch.setattr(drive_ingest, "get_drive_service", _fake_get_drive_service)
+
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 404
+    assert "folder was not found" in res.json()["detail"].lower()
+
+
+def test_drive_verify_requires_admin(oauth_env, fake_drive):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1", extra_member="peon", extra_role="member"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('peon', org)}"})
+    assert res.status_code == 403
+    assert fake_drive.instances == []
+
+
+def test_drive_verify_requires_membership(oauth_env, fake_drive):
+    client, session_factory = oauth_env
+    org_a = asyncio.run(_seed_org(session_factory, "admin_a"))
+    asyncio.run(_seed_drive_connector(session_factory, org_a))
+    res = client.post(
+        _drive_verify_path(org_a),
+        headers={"Authorization": f"Bearer {_token('admin_b', 'org_b_only')}"},
+    )
+    assert res.status_code == 403
+    assert fake_drive.instances == []
+
+
+def test_drive_verify_org_b_cannot_verify_org_a(oauth_env, fake_drive, monkeypatch):
+    client, session_factory = oauth_env
+    org_a = asyncio.run(_seed_org(session_factory, "admin_a"))
+    org_b = asyncio.run(_seed_org(session_factory, "admin_b"))
+    asyncio.run(_seed_drive_connector(session_factory, org_a))
+
+    from app import connectors
+
+    get_connector_calls: list[tuple[str, str]] = []
+    real_get_connector = connectors.get_connector
+
+    async def spy_get_connector(db, org_id, source):
+        get_connector_calls.append((org_id, source))
+        return await real_get_connector(db, org_id, source)
+
+    monkeypatch.setattr(connectors, "get_connector", spy_get_connector)
+
+    res = client.post(
+        _drive_verify_path(org_a),
+        headers={"Authorization": f"Bearer {_token('admin_b', org_b)}"},
+    )
+    assert res.status_code == 403
+    assert res.json()["detail"] == "Not a member of this organization"
+    assert get_connector_calls == []
+    assert fake_drive.instances == []
+
+
+def test_drive_verify_never_leaks_token_in_body_or_logs(oauth_env, fake_drive, monkeypatch, caplog):
+    import logging
+
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+
+    import app.google_auth as google_auth
+
+    monkeypatch.setattr(google_auth, "get_credentials", lambda **kwargs: object())
+
+    with caplog.at_level(logging.WARNING):
+        res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 200, res.text
+    assert SENTINEL_REFRESH not in res.text
+    assert "ya29.access-token-for-verify-tests" not in res.text
+    assert SENTINEL_REFRESH not in caplog.text
+    assert "ya29.access-token-for-verify-tests" not in caplog.text
+
+    msg = (
+        "Could not refresh the org's stored Google Drive token — the "
+        "connection has likely been revoked or expired. Ask an org admin "
+        "to reconnect Drive (re-save the Drive connector)."
+    )
+    monkeypatch.setattr(
+        google_auth,
+        "get_credentials",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError(msg)),
+    )
+    with caplog.at_level(logging.DEBUG):
+        res2 = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res2.status_code == 400
+    assert SENTINEL_REFRESH not in res2.text
+    assert SENTINEL_REFRESH not in caplog.text
+
+
+def test_drive_verify_does_not_mutate_stored_connector(oauth_env, fake_drive, monkeypatch):
+    client, session_factory = oauth_env
+    org = asyncio.run(_seed_org(session_factory, "admin1"))
+    asyncio.run(_seed_drive_connector(session_factory, org))
+    before = asyncio.run(_drive_connector_snapshot(session_factory, org))
+
+    import app.google_auth as google_auth
+
+    monkeypatch.setattr(google_auth, "get_credentials", lambda **kwargs: object())
+
+    res = client.post(_drive_verify_path(org), headers={"Authorization": f"Bearer {_token('admin1', org)}"})
+    assert res.status_code == 200, res.text
+    after = asyncio.run(_drive_connector_snapshot(session_factory, org))
+    assert after == before
