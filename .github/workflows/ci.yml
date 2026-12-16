@@ -22,6 +22,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest pytest-asyncio ruff aiosqlite httpx respx
+          pip install pytest-timeout
 
       - name: Lint
         run: ruff check app/ --select E,F
