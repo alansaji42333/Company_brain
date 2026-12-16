@@ -20,6 +20,26 @@ def get_drive_service(credentials=None):
     return build("drive", "v3", credentials=creds)
 
 
+def probe_drive_folder(service, folder_id: str) -> tuple[str, int, list[str], bool]:
+    """Lightweight connectivity check: folder metadata + first page of children.
+
+    Returns (folder_name, file_count_on_page, file_names, has_more).
+    `file_count` is the size of this page only (pageSize=5), not a full census.
+    """
+    meta = service.files().get(fileId=folder_id, fields="id,name").execute()
+    folder_name = meta.get("name") or ""
+    page = service.files().list(
+        q=f"'{folder_id}' in parents and trashed = false",
+        spaces="drive",
+        pageSize=5,
+        fields="nextPageToken, files(name)",
+    ).execute()
+    files = page.get("files") or []
+    names = [f["name"] for f in files if isinstance(f.get("name"), str)]
+    has_more = bool(page.get("nextPageToken"))
+    return folder_name, len(names), names[:5], has_more
+
+
 def list_files_in_folder(service, folder_id: str) -> list[dict]:
     files = []
     page_token = None
