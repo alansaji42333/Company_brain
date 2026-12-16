@@ -11,15 +11,19 @@ import {
   type MyOrg,
   type MyOrgSummary,
 } from "./api/client";
-import { AUTH0_CONFIGURED } from "./auth/config";
+import { AUTH0_CONFIGURED, GOOGLE_CLIENT_ID, GOOGLE_CONFIGURED } from "./auth/config";
+
+const GOOGLE_ID_TOKEN_KEY = "auth_token";
 
 type Page = "chat" | "skills" | "connectors";
 
 export default function App() {
-  // Stable mode split: the Auth0 tree and the dev (paste-token) tree never
-  // mix — useAuth0 requires its provider, so it must only live inside one.
+  // Stable mode split: Auth0 needs its provider; Google vs dev are separate trees.
   if (AUTH0_CONFIGURED) {
     return <Auth0App />;
+  }
+  if (GOOGLE_CONFIGURED) {
+    return <GoogleApp />;
   }
   return <DevApp />;
 }
@@ -123,7 +127,151 @@ function Auth0App() {
   );
 }
 
-// --- Dev mode (no VITE_AUTH0_* config) ---------------------------------------
+// --- Google Sign-In (ID token) ----------------------------------------------
+
+function GoogleApp() {
+  const [token, setToken] = useState(() => sessionStorage.getItem(GOOGLE_ID_TOKEN_KEY) || "");
+  const [me, setMe] = useState<MyOrg | null>(null);
+  const [orgs, setOrgs] = useState<MyOrgSummary[]>([]);
+  const [bootError, setBootError] = useState("");
+  const [authFailed, setAuthFailed] = useState(false);
+  const [gsiReady, setGsiReady] = useState(false);
+
+  const clearGoogleSession = useCallback(() => {
+    sessionStorage.removeItem(GOOGLE_ID_TOKEN_KEY);
+    const g = (window as Window & { google?: { accounts?: { id: { disableAutoSelect: () => void } } } }).google;
+    g?.accounts?.id.disableAutoSelect();
+    setToken("");
+    setMe(null);
+    setOrgs([]);
+  }, []);
+
+  const tokenGetter = useCallback(async () => {
+    const value = sessionStorage.getItem(GOOGLE_ID_TOKEN_KEY) || "";
+    if (!value) throw new Error("No ID token — sign in again.");
+    return value;
+  }, []);
+
+  useEffect(() => {
+    if (token) return;
+
+    let cancelled = false;
+    const script = document.createElement("script");
+    script.src = "https://accounts.google.com/gsi/client";
+    script.async = true;
+    script.onload = () => {
+      if (cancelled) return;
+      const g = (window as Window & {
+        google?: {
+          accounts: {
+            id: {
+              initialize: (cfg: {
+                client_id: string;
+                callback: (res: { credential?: string }) => void;
+              }) => void;
+              renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
+            };
+          };
+        };
+      }).google;
+      if (!g?.accounts?.id) return;
+      g.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: (res) => {
+          if (!res.credential) return;
+          sessionStorage.setItem(GOOGLE_ID_TOKEN_KEY, res.credential);
+          setAuthFailed(false);
+          setToken(res.credential);
+        },
+      });
+      const el = document.getElementById("google-signin-button");
+      if (el) {
+        g.accounts.id.renderButton(el, { theme: "outline", size: "large", width: Math.min(360, el.clientWidth || 360) });
+      }
+      setGsiReady(true);
+    };
+    document.body.appendChild(script);
+    return () => {
+      cancelled = true;
+      script.remove();
+    };
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+
+    registerAuth({
+      tokenGetter,
+      onUnauthorized: () => {
+        clearGoogleSession();
+        setAuthFailed(true);
+      },
+    });
+
+    let cancelled = false;
+    const loadSession = async () => {
+      const { orgs: memberships } = await api.listMyOrgs();
+      if (cancelled) return;
+      const stored = getActiveOrgId();
+      if (stored && !memberships.some((o) => o.id === stored)) setActiveOrgId(null);
+      const myOrg = await api.getMyOrg();
+      if (cancelled) return;
+      setOrgs(memberships);
+      setMe(myOrg);
+    };
+
+    void loadSession().catch((e: unknown) => {
+      if (!cancelled) setBootError(e instanceof Error ? e.message : String(e));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, tokenGetter, clearGoogleSession]);
+
+  if (!token) {
+    return (
+      <div style={{ maxWidth: 400, margin: "100px auto", textAlign: "center" }}>
+        <h2>Company Brain</h2>
+        <p style={{ color: "#666", marginBottom: 20 }}>
+          Sign in with Google to reach your organization&apos;s workspace.
+        </p>
+        {authFailed && <p style={{ color: "#c00" }}>Sign-in expired or was rejected — try again.</p>}
+        <div id="google-signin-button" style={{ display: "flex", justifyContent: "center", minHeight: 44 }} />
+        {!gsiReady && <p style={{ color: "#888", fontSize: 14 }}>Loading Google Sign-In…</p>}
+      </div>
+    );
+  }
+  if (bootError) {
+    return <SignInError message={bootError} onRetry={() => window.location.reload()} />;
+  }
+  if (!me) {
+    return <Splash label="Loading your workspace…" />;
+  }
+
+  const switchOrg = (orgId: string) => {
+    if (orgId === me.id) return;
+    setActiveOrgId(orgId);
+    void (async () => {
+      try {
+        setMe(await api.getMyOrg());
+      } catch (e: unknown) {
+        setBootError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+  };
+
+  return (
+    <Shell
+      me={me}
+      orgs={orgs}
+      onSwitchOrg={switchOrg}
+      onSignOut={clearGoogleSession}
+      activeOrgKey={me.id}
+    />
+  );
+}
+
+// --- Dev mode (no VITE_AUTH0_* / VITE_GOOGLE_CLIENT_ID) ----------------------
 
 function DevApp() {
   const [token, setToken] = useState(api.getToken());

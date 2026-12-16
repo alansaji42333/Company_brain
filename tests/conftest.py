@@ -14,8 +14,25 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("LLM_MODEL", "test-model")
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("JWT_ALGORITHM", "HS256")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
     monkeypatch.setenv("CORS_ORIGINS", "*")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/15")
     monkeypatch.setenv("AUTH0_ENABLED", "false")
     monkeypatch.setenv("SCHEDULE_ENABLED", "false")
+
+    import app.config as app_config
+
+    monkeypatch.setattr(app_config, "JWT_SECRET", "test-secret", raising=False)
+    monkeypatch.setattr(app_config, "GOOGLE_CLIENT_ID", "", raising=False)
+    monkeypatch.setattr(app_config, "AUTH0_ENABLED", False, raising=False)
+
+    try:
+        from app import auth as app_auth
+
+        monkeypatch.setattr(app_auth, "JWT_SECRET", "test-secret", raising=False)
+        monkeypatch.setattr(app_auth, "GOOGLE_CLIENT_ID", "", raising=False)
+        monkeypatch.setattr(app_auth, "AUTH0_ENABLED", False, raising=False)
+    except ImportError:
+        pass
+
     yield

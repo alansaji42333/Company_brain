@@ -20,12 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _reachable_postgres_url() -> str | None:
     """Return a libpq-verified URL for a disposable PG database, or None."""
-    probe = subprocess.run(
-        ["psql", "-d", "postgres", "-tAc", "select current_user, 1"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    try:
+        probe = subprocess.run(
+            ["psql", "-d", "postgres", "-tAc", "select current_user, 1"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError:
+        return None
     if probe.returncode != 0:
         return None
     out = probe.stdout.strip().split("|")

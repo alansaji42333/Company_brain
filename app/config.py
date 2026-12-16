@@ -87,6 +87,9 @@ AUTH0_DOMAIN: str = os.getenv("AUTH0_DOMAIN", "")
 AUTH0_AUDIENCE: str = os.getenv("AUTH0_AUDIENCE", "")
 AUTH0_JWKS_CACHE_TTL: int = int(os.getenv("AUTH0_JWKS_CACHE_TTL", "3600"))
 
+# Google Sign-In (ID token verification — Login web client id; no secret here).
+GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "")
+
 CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "*")
 RATE_LIMIT: str = os.getenv("RATE_LIMIT", "30/minute")
 
@@ -144,23 +147,31 @@ def validate_config():
             "AUTH0_ENABLED is true but CORS_ORIGINS is '*': set explicit origins"
         )
     GOOGLE_OAUTH_REQUIRED = ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_REDIRECT_URI")
-    if AUTH0_ENABLED:
-        # With real (Auth0) login, self-serve Drive onboarding is part of the
-        # setup — require the whole OAuth web-flow config so a missing piece
-        # fails at startup instead of as a broken UI flow.
-        if not FRONTEND_URL:
-            raise RuntimeError("AUTH0_ENABLED is true but FRONTEND_URL is not set")
-        not_set = [
-            name
-            for name, value in zip(
-                GOOGLE_OAUTH_REQUIRED,
-                (GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REDIRECT_URI),
+    oauth_values = (GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REDIRECT_URI)
+
+    def _require_real_login_extras(enabled_label: str):
+        if CORS_ORIGINS.strip() == "*":
+            raise RuntimeError(
+                f"{enabled_label} but CORS_ORIGINS is '*': set explicit origins"
             )
-            if not value
+        if not FRONTEND_URL:
+            raise RuntimeError(f"{enabled_label} but FRONTEND_URL is not set")
+        not_set = [
+            name for name, value in zip(GOOGLE_OAUTH_REQUIRED, oauth_values) if not value
         ]
         if not_set:
-            raise RuntimeError(f"AUTH0_ENABLED is true but {', '.join(not_set)} not set")
-    elif not (GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET and GOOGLE_OAUTH_REDIRECT_URI):
+            raise RuntimeError(f"{enabled_label} but {', '.join(not_set)} not set")
+
+    if AUTH0_ENABLED:
+        _require_real_login_extras("AUTH0_ENABLED is true")
+    elif GOOGLE_CLIENT_ID:
+        _require_real_login_extras("GOOGLE_CLIENT_ID is set")
+    elif not JWT_SECRET:
+        raise RuntimeError(
+            "No authentication provider configured: set AUTH0_ENABLED, "
+            "GOOGLE_CLIENT_ID, or JWT_SECRET"
+        )
+    elif not all(oauth_values):
         logger.warning(
             "Drive OAuth onboarding disabled: set GOOGLE_OAUTH_CLIENT_ID, "
             "GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REDIRECT_URI to enable "

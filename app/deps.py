@@ -13,6 +13,22 @@ from app.database import get_db
 from app.orgs import resolve_auth_context
 
 
+def display_name_from_claims(payload: dict) -> str | None:
+    """Derive a human label from verified OIDC-style claims (routing/display only)."""
+    given = payload.get("given_name")
+    if isinstance(given, str) and given.strip():
+        return given.strip()
+    name = payload.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    email = payload.get("email")
+    if isinstance(email, str) and "@" in email:
+        local = email.split("@", 1)[0].strip()
+        if local:
+            return local
+    return None
+
+
 async def get_auth_context(
     authorization: str | None = Header(None),
     x_org_id: str | None = Header(None),
@@ -33,7 +49,9 @@ async def get_auth_context(
 
     org_candidate = _org_candidate(payload, x_org_id)
     try:
-        return await resolve_auth_context(db, user_id, org_candidate)
+        return await resolve_auth_context(
+            db, user_id, org_candidate, display_name=display_name_from_claims(payload)
+        )
     except AuthError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
 
@@ -67,7 +85,9 @@ async def resolve_ctx_from_token(
     if not user_id:
         raise AuthError("Token missing 'sub' claim")
     org_candidate = _org_candidate(payload, x_org_id or payload_org_hint)
-    return await resolve_auth_context(db, user_id, org_candidate)
+    return await resolve_auth_context(
+        db, user_id, org_candidate, display_name=display_name_from_claims(payload)
+    )
 
 
 def _org_candidate(payload: dict, x_org_id: str | None) -> str | None:

@@ -119,6 +119,14 @@ function DriveCard(
   const [folderId, setFolderId] = useState("");
   const [starting, setStarting] = useState(false);
   const [sync, setSync] = useState<SyncState | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<{
+    folder_name: string;
+    file_count: number;
+    file_names: string[];
+    has_more: boolean;
+  } | null>(null);
+  const [verifyError, setVerifyError] = useState("");
 
   const connected = Boolean(connector?.configured);
 
@@ -149,6 +157,25 @@ function DriveCard(
     }
   };
 
+  const verifyConnection = async () => {
+    setVerifying(true);
+    setVerifyError("");
+    setVerifyResult(null);
+    try {
+      const res = await api.verifyDriveConnector(orgId);
+      setVerifyResult({
+        folder_name: res.folder_name,
+        file_count: res.file_count,
+        file_names: res.file_names,
+        has_more: res.has_more,
+      });
+    } catch (e: unknown) {
+      setVerifyError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifying(false);
+    }
+  };
+
   return (
     <section style={card}>
       <h3 style={cardTitle}>Google Drive</h3>
@@ -174,6 +201,32 @@ function DriveCard(
         </div>
       )}
       {!isAdmin && connected && <p style={{ color: "#888", fontSize: 13 }}>Only org admins can change this connection.</p>}
+      {connected && isAdmin && (
+        <>
+          <button
+            onClick={verifyConnection}
+            disabled={verifying}
+            style={{ padding: 8, background: "#eee", border: "1px solid #ddd", borderRadius: 6, marginTop: 8, marginRight: 8 }}
+          >
+            {verifying ? "Checking Drive…" : "Verify connection"}
+          </button>
+          {verifyResult && (
+            <div style={{ marginTop: 8, color: "#333", fontSize: 13 }}>
+              <p style={{ margin: "4px 0" }}>
+                Folder: <strong>{verifyResult.folder_name}</strong> —{" "}
+                {verifyResult.file_count} file{verifyResult.file_count === 1 ? "" : "s"} on this page
+                {verifyResult.has_more ? " (more in folder)" : ""}
+              </p>
+              {verifyResult.file_names.length > 0 && (
+                <p style={{ margin: "4px 0", color: "#666" }}>{verifyResult.file_names.join(", ")}</p>
+              )}
+            </div>
+          )}
+          {verifyError && (
+            <p style={{ marginTop: 8, color: "#a00", fontSize: 13 }}>{verifyError}</p>
+          )}
+        </>
+      )}
       {connected && isAdmin && (
         <DisconnectButton orgId={orgId} source="drive" onSaved={onSaved} onError={onError} />
       )}
