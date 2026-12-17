@@ -1,4 +1,3 @@
-import hashlib
 import logging
 from datetime import datetime, timezone
 
@@ -171,11 +170,6 @@ def _format_dialogue(messages: list[dict], channel_name: str, client: WebClient 
     return "\n".join(lines)
 
 
-def _build_window_id(messages: list[dict]) -> str:
-    combined = "".join(m.get("ts", "") for m in messages)
-    return hashlib.md5(combined.encode()).hexdigest()[:12]
-
-
 def _message_ts(msg: dict) -> float:
     return float(msg.get("ts", "0"))
 
@@ -219,10 +213,10 @@ def conversation_to_chunks(
     conversation: list[dict],
     channel_id: str,
     channel_name: str,
-    window_id: str,
     user_id: str = "",
     org_id: str = "",
     client: WebClient | None = None,
+    start_index: int = 0,
 ) -> list[dict]:
     dialogue = _format_dialogue(conversation, channel_name, client)
     first_ts = conversation[0].get("ts", "0")
@@ -235,7 +229,7 @@ def conversation_to_chunks(
             "doc_id": f"slack_{channel_id}",
             "doc_name": f"#{channel_name}",
             "source_url": permalink,
-            "chunk_index": 0,
+            "chunk_index": start_index,
             "text": dialogue,
             "source_type": "slack",
             "channel_name": channel_name,
@@ -245,7 +239,7 @@ def conversation_to_chunks(
         }]
 
     doc = {
-        "id": f"slack_{channel_id}_{window_id}",
+        "id": f"slack_{channel_id}",
         "name": f"#{channel_name}",
         "source_url": permalink,
         "text": dialogue,
@@ -259,6 +253,7 @@ def conversation_to_chunks(
         c["source_type"] = "slack"
         c["channel_name"] = channel_name
         c["ingested_at"] = ingested_at
+        c["chunk_index"] += start_index
     return sub_chunks
 
 
@@ -303,10 +298,15 @@ def ingest_slack_channel(channel_id: str, user_id: str = "", org_id: str = "") -
     logger.info("Grouped into %d conversation(s) for #%s", len(conversations), channel_name)
 
     all_chunks = []
+    next_index = 0
     for conv in conversations:
-        window_id = _build_window_id(conv)
-        chunks = conversation_to_chunks(conv, channel_id, channel_name, window_id, user_id=user_id, org_id=org_id, client=client)
+        chunks = conversation_to_chunks(
+            conv, channel_id, channel_name,
+            user_id=user_id, org_id=org_id, client=client,
+            start_index=next_index,
+        )
         all_chunks.extend(chunks)
+        next_index += len(chunks)
 
     logger.info("Created %d chunk(s) from #%s", len(all_chunks), channel_name)
     return all_chunks
