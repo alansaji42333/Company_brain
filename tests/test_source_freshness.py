@@ -415,6 +415,7 @@ def test_slack_channel_windows_do_not_collide_chunk_index(fake_store, monkeypatc
 
     collections, _ = fake_store
     fake = collections[vectorstore.COLLECTION_NAME]
+    monkeypatch.setattr(slack_ingest, "_resolve_user", lambda uid, client=None: "Tester")
     gap_seconds = SLACK_CONVERSATION_WINDOW_MINUTES * 60 + 1
 
     def _slack_msg(ts: str, text: str) -> dict:
@@ -453,7 +454,6 @@ def test_slack_channel_windows_do_not_collide_chunk_index(fake_store, monkeypatc
         )
         monkeypatch.setattr(slack_ingest, "fetch_thread_replies", lambda *a, **k: [])
         monkeypatch.setattr(slack_ingest, "_get_permalink", lambda *a, **k: "")
-        monkeypatch.setattr(slack_ingest, "_resolve_user", lambda uid, client=None: "Tester")
         monkeypatch.setattr(
             worker_module,
             "_load_org_connector",
