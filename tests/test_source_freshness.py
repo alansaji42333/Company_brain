@@ -405,6 +405,109 @@ def test_org_A_sweep_never_touches_org_B_same_doc_id(fake_store, monkeypatch):
 # 4. Slack: per-channel wholesale replace
 # =====================================================================
 
+def test_slack_channel_windows_do_not_collide_chunk_index(fake_store, monkeypatch):
+    from app import slack_ingest, vectorstore
+    from app.chunking import token_count
+    from app.config import CHUNK_SIZE, SLACK_CONVERSATION_WINDOW_MINUTES
+    from app.slack_ingest import _format_dialogue
+    from app import worker as worker_module
+    from app.worker import ingest_slack
+
+    collections, _ = fake_store
+    fake = collections[vectorstore.COLLECTION_NAME]
+    gap_seconds = SLACK_CONVERSATION_WINDOW_MINUTES * 60 + 1
+
+    def _slack_msg(ts: str, text: str) -> dict:
+        return {"ts": f"{ts:.6f}", "user": "U1", "text": text}
+
+    def _long_window_body() -> str:
+        first = "BETA in the first sentence here."
+        last = "GAMMA in the last sentence here."
+        mid = "filler "
+        for n in range(50, 200_000, 50):
+            body = first + " " + (mid * n) + last
+            dialogue = _format_dialogue([_slack_msg(2000.0, body)], "C900", client=None)
+            if token_count(dialogue) > CHUNK_SIZE:
+                return body
+        raise AssertionError("could not build a window longer than CHUNK_SIZE tokens")
+
+    long_text = _long_window_body()
+    messages_c900_full = [
+        _slack_msg(1000.0, "short text containing ALPHA"),
+        _slack_msg(1000.0 + gap_seconds, long_text),
+        _slack_msg(1000.0 + 2 * gap_seconds, "short text containing DELTA"),
+    ]
+    messages_c900_short = [messages_c900_full[0], messages_c900_full[2]]
+
+    def _run_real_slack_ingest(channel_ids, messages_by_channel):
+        slack_ingest._username_cache.clear()
+        fake_client = type("C", (), {"token": "xoxb-fake-collision-test"})()
+
+        monkeypatch.setattr(slack_ingest, "_get_client", lambda token=None: fake_client)
+        monkeypatch.setattr(slack_ingest, "_ensure_in_channel", lambda *a, **k: None)
+        monkeypatch.setattr(slack_ingest, "_get_channel_name", lambda cid, client=None: cid)
+        monkeypatch.setattr(
+            slack_ingest,
+            "fetch_channel_messages",
+            lambda cid, client=None: list(messages_by_channel.get(cid, [])),
+        )
+        monkeypatch.setattr(slack_ingest, "fetch_thread_replies", lambda *a, **k: [])
+        monkeypatch.setattr(slack_ingest, "_get_permalink", lambda *a, **k: "")
+        monkeypatch.setattr(slack_ingest, "_resolve_user", lambda uid, client=None: "Tester")
+        monkeypatch.setattr(
+            worker_module,
+            "_load_org_connector",
+            _fake_connector_loader({
+                ORG: {"slack": {"bot_token": "xoxb-fake-collision-test", "channel_ids": list(channel_ids)}},
+            }),
+        )
+        return asyncio_run_job(ingest_slack, {}, user_id="scheduler", org_id=ORG)
+
+    def _assert_slack_c900(expected_chunk_count, expect_sentinels, forbidden=()):
+        got = fake.get(where={"org_id": ORG, "doc_id": "slack_C900"})
+        ids = got["ids"]
+        metas = got["metadatas"]
+        docs = got["documents"]
+        n = len(ids)
+        assert n == expected_chunk_count
+        indexes = [m["chunk_index"] for m in metas]
+        assert sorted(indexes) == list(range(n))
+        assert len(indexes) == len(set(indexes))
+        for chunk_id, meta in zip(ids, metas):
+            assert chunk_id == vectorstore.stored_chunk_id(ORG, "slack_C900", meta["chunk_index"])
+        combined = "\n".join(docs)
+        for needle in expect_sentinels:
+            assert needle in combined
+        for needle in forbidden:
+            assert needle not in combined
+        return n
+
+    result1 = _run_real_slack_ingest(["C900"], {"C900": messages_c900_full})
+    n1 = _assert_slack_c900(result1["chunks_stored"], ("ALPHA", "BETA", "GAMMA", "DELTA"))
+    assert n1 > 3
+
+    result2 = _run_real_slack_ingest(["C900"], {"C900": messages_c900_short})
+    n2 = _assert_slack_c900(
+        result2["chunks_stored"],
+        ("ALPHA", "DELTA"),
+        forbidden=("BETA", "GAMMA"),
+    )
+
+    messages_c901 = [_slack_msg(5000.0, "short text containing OMEGA")]
+    result3 = _run_real_slack_ingest(
+        ["C900", "C901"],
+        {"C900": messages_c900_short, "C901": messages_c901},
+    )
+    assert result3["chunks_stored"] == n2 + 1
+    _assert_slack_c900(n2, ("ALPHA", "DELTA"), forbidden=("BETA", "GAMMA"))
+    c901 = fake.get(where={"org_id": ORG, "doc_id": "slack_C901"})
+    assert c901["ids"] == [vectorstore.stored_chunk_id(ORG, "slack_C901", 0)]
+    assert "OMEGA" in c901["documents"][0]
+    got_c900 = fake.get(where={"org_id": ORG, "doc_id": "slack_C900"})
+    by_idx = {m["chunk_index"]: doc for m, doc in zip(got_c900["metadatas"], got_c900["documents"])}
+    assert "ALPHA" in by_idx[0]
+
+
 def test_shrinking_slack_channel_leaves_no_orphan_chunks(fake_store, monkeypatch):
     from app import vectorstore
 
