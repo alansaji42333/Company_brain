@@ -150,8 +150,7 @@ function DriveCard(
     try {
       const job = await api.ingestAsync("drive", connector?.folder_id);
       if (!job.job_id) throw new Error("Ingest queue rejected the job (no job id)");
-      setSync({ jobId: job.job_id, status: "queued" });
-      pollJob(job.job_id, (s) => setSync(s));
+      pollJob(job.job_id, setSync);
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
     }
@@ -284,8 +283,7 @@ function SlackCard(
     try {
       const job = await api.ingestSlack();
       if (!job.job_id) throw new Error("Ingest queue rejected the job (no job id)");
-      setSync({ jobId: job.job_id, status: "queued" });
-      pollJob(job.job_id, (s) => setSync(s));
+      pollJob(job.job_id, setSync);
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
     }
@@ -433,9 +431,8 @@ function currentChannelIds(channels: string): string[] {
 }
 
 interface SyncState {
-  jobId: string;
-  status: string;
-  result?: Record<string, unknown> | null;
+  phase: "running" | "done" | "failed";
+  text: string;
 }
 
 function SyncButton(
@@ -444,16 +441,19 @@ function SyncButton(
 ) {
   return (
     <div style={{ marginTop: 12, color: "#666", fontSize: 13 }}>
-      <button onClick={onRun} style={{ padding: "6px 10px", background: "#eee", border: "1px solid #ddd", borderRadius: 6 }}>
+      <button
+        onClick={onRun}
+        disabled={state?.phase === "running"}
+        style={{ padding: "6px 10px", background: "#eee", border: "1px solid #ddd", borderRadius: 6 }}
+      >
         {label}
       </button>
       {state && (
-        <span style={{ marginLeft: 10 }}>
-          {state.status === "completed" || state.status === "success"
-            ? `Done: ${JSON.stringify(state.result ?? {})}`.slice(0, 140)
-            : state.status === "failed" || state.status === "error"
-              ? "Ingest failed — check the worker logs."
-              : `Job ${state.jobId}: ${state.status}…`}
+        <span
+          role="status"
+          style={{ marginLeft: 10, color: state.phase === "failed" ? "#a00" : state.phase === "done" ? "#1a7a35" : "#666" }}
+        >
+          {state.text}
         </span>
       )}
     </div>
@@ -485,21 +485,74 @@ const card: React.CSSProperties = {
 
 const cardTitle: React.CSSProperties = { marginTop: 0, marginBottom: 8 };
 
-// Poll GET /api/ingest/status/{job_id} (all statuses except
-// queued/running are terminal) every 2 seconds until done.
+// Job statuses sent by GET /api/ingest/status/{job_id} (the ARQ JobStatus
+// names, lower-cased — see app/jobs.py). "complete" means the job has ended,
+// NOT that it worked: a failed sync is a complete job with result.error set.
+const RUNNING_STATUS: Record<string, string> = {
+  queued: "Waiting to start…",
+  deferred: "Waiting to start…",
+  in_progress: "Syncing…",
+};
+
+// The status endpoint allows 30 calls a minute, shared by every sync this
+// user is watching, so poll slowly. The worker stops a job after 10 minutes.
+const POLL_MS = 5000;
+const MAX_POLLS = 132; // 11 minutes
+const MAX_POLL_ERRORS = 5;
+
 function pollJob(jobId: string, onStatus: (s: SyncState) => void): void {
-  let attempts = 0;
+  let polls = 0;
+  let errors = 0;
+  onStatus({ phase: "running", text: RUNNING_STATUS.queued });
+
   const tick = async () => {
-    attempts += 1;
+    polls += 1;
     try {
       const job = await api.getJob(jobId);
-      onStatus({ jobId, status: job.status, result: job.result });
-      if (["queued", "running", "pending"].includes(job.status) && attempts < 120) {
-        setTimeout(tick, 2000);
+      errors = 0;
+      const running = RUNNING_STATUS[job.status];
+      if (!running) {
+        onStatus(syncOutcome(job.status, job.result));
+        return;
       }
+      onStatus({ phase: "running", text: running });
     } catch {
-      onStatus({ jobId, status: "failed" });
+      // One failed check says nothing about the sync itself; keep trying.
+      errors += 1;
+      if (errors >= MAX_POLL_ERRORS) {
+        onStatus({ phase: "failed", text: "Lost track of this sync. Reload the page and check again." });
+        return;
+      }
     }
+    if (polls >= MAX_POLLS) {
+      onStatus({ phase: "failed", text: "This sync is taking too long. Check the worker, then try again." });
+      return;
+    }
+    setTimeout(() => void tick(), POLL_MS);
   };
-  void tick();
+  setTimeout(() => void tick(), 1000);
+}
+
+function syncOutcome(status: string, result: Record<string, unknown> | null): SyncState {
+  if (status !== "complete" || !result) {
+    return { phase: "failed", text: "Sync failed. Check the worker logs." };
+  }
+  if (result.error) {
+    return { phase: "failed", text: `Sync failed: ${String(result.error)}` };
+  }
+  const n = (key: string) => Number(result[key] ?? 0);
+  if ("files_processed" in result) {
+    return {
+      phase: "done",
+      text: `Synced ${plural(n("files_processed"), "file")}: ${n("ingested")} new, ${n("updated")} updated, ${n("skipped")} unchanged, ${n("deleted")} removed.`,
+    };
+  }
+  return {
+    phase: "done",
+    text: `Synced ${plural(n("channels"), "channel")}: ${plural(n("chunks_stored"), "passage")} stored.`,
+  };
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
