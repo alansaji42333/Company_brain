@@ -2,6 +2,11 @@ services:
   backend:
     build:
       context: .
+      args:
+        VITE_AUTH0_DOMAIN: ${VITE_AUTH0_DOMAIN:-}
+        VITE_AUTH0_CLIENT_ID: ${VITE_AUTH0_CLIENT_ID:-}
+        VITE_AUTH0_AUDIENCE: ${VITE_AUTH0_AUDIENCE:-}
+        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:-}
     ports:
       - "8000:8000"
     env_file:
@@ -9,9 +14,7 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379/0
     volumes:
-      - ./data/chroma:/app/data/chroma
-      - ./data/skills:/app/data/skills
-      - ./data/.last_synthesis_at:/app/data/.last_synthesis_at
+      - ./data:/app/data
       - ./credentials.json:/app/credentials.json:ro
       - ./token.json:/app/token.json:ro
     depends_on:
@@ -27,15 +30,18 @@ services:
   worker:
     build:
       context: .
+      args:
+        VITE_AUTH0_DOMAIN: ${VITE_AUTH0_DOMAIN:-}
+        VITE_AUTH0_CLIENT_ID: ${VITE_AUTH0_CLIENT_ID:-}
+        VITE_AUTH0_AUDIENCE: ${VITE_AUTH0_AUDIENCE:-}
+        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:-}
     entrypoint: scripts/worker-entrypoint.sh
     env_file:
       - .env
     environment:
       - REDIS_URL=redis://redis:6379/0
     volumes:
-      - ./data/chroma:/app/data/chroma
-      - ./data/skills:/app/data/skills
-      - ./data/.last_synthesis_at:/app/data/.last_synthesis_at
+      - ./data:/app/data
       - ./credentials.json:/app/credentials.json:ro
       - ./token.json:/app/token.json:ro
     depends_on:
