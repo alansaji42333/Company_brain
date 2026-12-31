@@ -146,9 +146,11 @@ def test_ws_auth_with_payload(app_client, monkeypatch):
     with app_client.websocket_connect("/ws/chat") as ws:
         ws.send_json({"action": "auth", "token": token})
         ws.send_json({"action": "chat", "message": "hi"})
-        # Should receive a sources event (no auth error / close).
-        evt = ws.receive_json()
-        assert evt["type"] == "sources", evt
+        # Should receive a sources event (no auth error / close). Read the
+        # turn to its end: hanging up mid-stream left the server side running
+        # while the test loop shut down, which hung now and then.
+        events = _receive_until(ws, {"message"})
+        assert events[0]["type"] == "sources", events
 
 
 def test_ws_auth_rejected_closes(app_client):
