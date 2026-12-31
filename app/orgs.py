@@ -16,6 +16,7 @@ import uuid
 
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthContext, AuthError
@@ -82,7 +83,13 @@ def _personal_org_name(display_name: str | None) -> str:
 async def get_or_create_personal_org(
     db: AsyncSession, user_id: str, display_name: str | None = None
 ) -> AuthContext:
-    """Return the user's personal-org AuthContext, creating it if absent."""
+    """Return the user's personal-org AuthContext, creating it if absent.
+
+    A new org is COMMITTED here: this runs while resolving a request's
+    identity, and most requests (and the WebSocket handshake) never commit.
+    Without it the org vanished at the end of the request, and the user's
+    first chat message failed on the conversations → organizations key.
+    """
     org_id = personal_org_id(user_id)
     membership = await get_membership(db, org_id, user_id)
     if membership is not None:
@@ -103,7 +110,16 @@ async def get_or_create_personal_org(
         slug=personal_org_slug(user_id),
     ))
     db.add(Membership(org_id=org_id, user_id=user_id, role=ROLE_ADMIN))
-    await db.flush()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # A browser sends several requests at once on first load; another one
+        # created the org a moment ago. Use that one.
+        await db.rollback()
+        membership = await get_membership(db, org_id, user_id)
+        if membership is None:
+            raise
+        return AuthContext(user_id=user_id, org_id=org_id, role=membership.role)
     logger.info("Created personal org %s for %s", org_id, user_id)
     return AuthContext(user_id=user_id, org_id=org_id, role=ROLE_ADMIN)
 

@@ -421,9 +421,14 @@ async def _ws_run_stream(ws: WebSocket, ctx: AuthContext, kind: str, **kwargs):
                 )
             async for evt in gen:
                 await ws.send_json(evt)
-        except Exception as e:
+        except WebSocketDisconnect:
+            raise
+        except Exception:
+            # The exception text can hold SQL, parameters or credentials, so
+            # it goes to the server log and never to the browser.
+            logger.exception("Chat stream failed for org %s", ctx.org_id)
             await db.rollback()
-            await ws.send_json({"type": "error", "detail": str(e)})
+            await ws.send_json({"type": "error", "detail": "Something went wrong. Please try again."})
 
 
 # Serve static assets. The Vite build emits index.html referencing
