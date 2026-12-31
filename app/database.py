@@ -2,11 +2,13 @@ import logging
 from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import JSON, BigInteger, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, relationship
 
-from app.config import DATABASE_URL
+from app.config import DATABASE_URL, EMBEDDING_DIM
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +150,31 @@ class DriveOAuthPending(Base):
     created_at = Column(BigInteger, nullable=False)
     expires_at = Column(BigInteger, nullable=False)
     consumed_at = Column(BigInteger, nullable=True)
+
+
+class ContentChunk(Base):
+    """One searchable piece of ingested content, with its embedding.
+
+    `collection` separates raw documents from approved playbooks. `meta` keeps
+    the chunk's full metadata; the columns beside it are the parts used in
+    filters. Read and written only through app.vectorstore.
+    """
+    __tablename__ = "content_chunks"
+    __table_args__ = (
+        Index("ix_content_chunks_org_doc", "collection", "org_id", "doc_id"),
+        Index("ix_content_chunks_org_ingested", "collection", "org_id", "ingested_at"),
+    )
+
+    collection = Column(String(32), primary_key=True)
+    id = Column(String, primary_key=True)
+    org_id = Column(String, nullable=False)
+    doc_id = Column(String, nullable=False)
+    source_type = Column(String(16), nullable=False)
+    chunk_index = Column(Integer, nullable=False)
+    text = Column(Text, nullable=False)
+    meta = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
+    embedding = Column(Vector(EMBEDDING_DIM), nullable=False)
+    ingested_at = Column(DateTime(timezone=True), nullable=False)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

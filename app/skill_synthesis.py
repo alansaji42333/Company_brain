@@ -10,7 +10,7 @@ from app.config import (
 )
 from app.llm import chat_completion
 from app.skill_store import create_skill, list_skills
-from app.vectorstore import COLLECTION_NAME, _get_collection
+from app.vectorstore import list_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -33,34 +33,10 @@ def _write_last_synthesis_at(org_id: str, timestamp: str):
         f.write(timestamp)
 
 
-def _fetch_new_chunks(last_synthesis_at: str | None, org_id: str | None = None) -> list[dict]:
-    col = _get_collection(COLLECTION_NAME)
-    where = None
-    if last_synthesis_at and org_id:
-        where = {"$and": [{"ingested_at": {"$gt": last_synthesis_at}}, {"org_id": org_id}]}
-    elif last_synthesis_at:
-        where = {"ingested_at": {"$gt": last_synthesis_at}}
-    elif org_id:
-        where = {"org_id": org_id}
-
-    offset = 0
-    limit = 1000
-    all_chunks = []
-    while True:
-        results = col.get(limit=limit, offset=offset, where=where, include=["documents", "metadatas"])
-        if not results["ids"]:
-            break
-        for i, doc_id in enumerate(results["ids"]):
-            all_chunks.append({
-                "id": doc_id,
-                "text": results["documents"][i] if results["documents"] else "",
-                "metadata": results["metadatas"][i] if results["metadatas"] else {},
-            })
-        offset += limit
-        if len(results["ids"]) < limit:
-            break
-
-    return all_chunks
+def _fetch_new_chunks(last_synthesis_at: str | None, org_id: str) -> list[dict]:
+    """The org's chunks stored since the last run (all of them on the first)."""
+    since = datetime.fromisoformat(last_synthesis_at) if last_synthesis_at else None
+    return list_chunks(org_id, ingested_after=since)
 
 
 def _batch_chunks(chunks: list[dict]) -> list[list[dict]]:
@@ -137,6 +113,9 @@ def synthesize(org_id: str | None = None) -> dict:
     watermark is tracked per-org so organizations progress independently.
     """
     org_id = org_id or ""
+    # Taken before reading, so content synced while this run is busy with the
+    # LLM is picked up next time instead of being skipped.
+    started_at = datetime.now(timezone.utc).isoformat()
     last_at = _read_last_synthesis_at(org_id)
     chunks = _fetch_new_chunks(last_at, org_id=org_id)
 
@@ -177,8 +156,7 @@ def synthesize(org_id: str | None = None) -> dict:
             except Exception as e:
                 logger.error("Failed to create skill '%s': %s", title, e)
 
-    now = datetime.now(timezone.utc).isoformat()
-    _write_last_synthesis_at(org_id, now)
+    _write_last_synthesis_at(org_id, started_at)
 
     return {
         "batches_processed": len(batches),

@@ -49,7 +49,7 @@ TOP_K_SKILLS: int = 2
 SYNTHESIS_CHUNKS_PER_BATCH: int = 15
 
 EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
-CHROMA_DIR: str = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "chroma")
+EMBEDDING_DIM: int = 384  # output size of EMBEDDING_MODEL; content_chunks.embedding must match
 COLLECTION_NAME: str = "company_docs"
 COLLECTION_SKILLS: str = "skill_docs"
 

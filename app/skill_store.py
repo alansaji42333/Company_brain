@@ -103,7 +103,7 @@ def _skill_doc_id(org_id: str, skill_id: str) -> str:
 
 
 def _skill_stored_id(org_id: str, skill_id: str) -> str:
-    """The stored Chroma id of an org skill's embedded vector (chunk 0).
+    """The stored id of an org skill's embedded vector (chunk 0).
 
     Single derivation: add_chunks (via vectorstore._chunk_id → stored_chunk_id)
     computes the id for a chunk with doc_id=_skill_doc_id and chunk_index=0
@@ -185,6 +185,11 @@ def approve_skill(org_id: str, skill_id: str):
     with open(path, "w") as f:
         f.write(frontmatter.dumps(post))
 
+    _embed_skill(org_id, skill_id, post)
+    logger.info("Approved and embedded skill doc: %s (stored id %s)", skill_id, _skill_stored_id(org_id, skill_id))
+
+
+def _embed_skill(org_id: str, skill_id: str, post: frontmatter.Post):
     full_text = f"# {post['title']}\n\n{post.content}"
     chunk = {
         "doc_id": _skill_doc_id(org_id, skill_id),
@@ -198,7 +203,16 @@ def approve_skill(org_id: str, skill_id: str):
         "org_id": org_id,
     }
     add_chunks([chunk], collection=COLLECTION_SKILLS)
-    logger.info("Approved and embedded skill doc: %s (stored id %s)", skill_id, _skill_stored_id(org_id, skill_id))
+
+
+def embed_approved_skill(org_id: str, skill_id: str):
+    """Rebuild the search entry of an already-approved skill, leaving the
+    skill document itself untouched (used by scripts/reindex_skills.py)."""
+    with open(os.path.join(_org_dir(org_id), f"{skill_id}.md")) as f:
+        post = frontmatter.load(f)
+    if post.get("status") != "approved":
+        raise ValueError(f"Skill {skill_id} is not approved")
+    _embed_skill(org_id, skill_id, post)
 
 
 def reject_skill(org_id: str, skill_id: str):

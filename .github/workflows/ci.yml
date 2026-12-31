@@ -9,6 +9,15 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,4 +50,31 @@ jobs:
           # dev-grade Fernet key from JWT_SECRET when CONNECTOR_SECRETS_KEY
           # is unset (not a real secret, never matches production).
           JWT_SECRET: ci-test-secret-not-for-prod
+          # The real-database tests use the service above. Without this they
+          # would skip quietly if it were unreachable.
+          PGHOST: localhost
+          PGUSER: postgres
+          REQUIRE_POSTGRES: "1"
         run: pytest tests/ -v
+
+  # Builds the image that gets deployed and starts it, because a container
+  # that cannot boot and a page with no scripts both pass the tests above.
+  image:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image (type-checks and builds the frontend)
+        run: docker build -t company-brain .
+
+      - name: Start it and load the page
+        run: scripts/smoke_test_image.sh company-brain

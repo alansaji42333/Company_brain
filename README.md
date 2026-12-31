@@ -4,7 +4,9 @@ A local RAG (retrieval-augmented generation) pipeline that ingests documents fro
 
 ## Prerequisites
 
-- **Python 3.11+**
+- **Python 3.11+** and **Node 22+** (to build the screens)
+- **PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension** — Neon and Supabase include it; for local use, the `pgvector/pgvector:pg16` Docker image
+- **Redis** — runs the background sync jobs
 - **Google Cloud project** with the Drive API, Calendar API, and Sheets API enabled
 - **Slack App** with appropriate scopes (for Slack ingestion and messaging)
 - **Ollama account** — an API key (`OLLAMA_API_KEY`) and the API base URL (`OLLAMA_BASE_URL`)
@@ -68,6 +70,29 @@ Optional tunables:
 - `CHUNK_OVERLAP` — overlap between chunks (default: 50)
 - `TOP_K_RETRIEVAL` — number of chunks to retrieve per query (default: 5)
 - `LEGACY_CONNECTOR_ORG_ID` — exact org id allowed to use the global connector credentials; empty binds nobody (see "Legacy connector binding" under Notes)
+
+Create the tables, then build the screens (they are not committed to git, so
+a fresh clone shows a blank page until you do):
+
+```bash
+alembic upgrade head
+cd frontend && npm ci && npm run build && cd ..
+```
+
+The Docker image does both by itself.
+
+### Upgrading from the ChromaDB version
+
+Searchable content moved from ChromaDB files into Postgres, because the web
+app and the worker could not safely share those files. Nothing is copied over,
+so after `alembic upgrade head`:
+
+1. Restart the web app **and** the worker.
+2. On the Connectors page, sync each source again.
+3. Make already-approved playbooks searchable again:
+   `python -m scripts.reindex_skills --apply`
+
+`data/chroma/` is no longer used and can be deleted. Keep `data/skills/`.
 
 ## Login setup
 
@@ -151,7 +176,7 @@ ever appears in the UI.
 python -m app.cli ingest
 ```
 
-Opens browser for Google OAuth (first time only), downloads supported files (Google Docs, PDFs, text files), chunks and stores them in ChromaDB.
+Opens browser for Google OAuth (first time only), downloads supported files (Google Docs, PDFs, text files), chunks and stores them in Postgres.
 
 ### Ingest Slack messages
 
@@ -159,7 +184,7 @@ Opens browser for Google OAuth (first time only), downloads supported files (Goo
 python -m app.cli ingest-slack
 ```
 
-Fetches message history from configured Slack channels, groups messages into conversation chunks (threads + time-windowed conversations), and stores them in ChromaDB.
+Fetches message history from configured Slack channels, groups messages into conversation chunks (threads + time-windowed conversations), and stores them in Postgres.
 
 ### Generate skill documents
 
@@ -209,6 +234,26 @@ Endpoints:
 | `/skills/{id}/approve` | POST | Approve (embeds for retrieval) |
 | `/skills/{id}/reject` | POST | Reject (removes from retrieval) |
 
+Run the background worker beside it; without it, syncs stay queued:
+
+```bash
+arq app.worker.WorkerSettings
+```
+
+### Run the tests
+
+```bash
+pytest tests/
+```
+
+Some tests need a real Postgres with pgvector on `localhost:5432` and skip
+without one. To include them:
+
+```bash
+docker run -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg16
+PGHOST=localhost PGUSER=postgres REQUIRE_POSTGRES=1 pytest tests/
+```
+
 ## Project structure
 
 ```
@@ -221,8 +266,8 @@ company-brain/
     drive_ingest.py     # Google Drive file download + text extraction
     slack_ingest.py     # Slack history fetching + conversation chunking
     chunking.py         # token-based text splitting
-    embeddings.py       # sentence-transformers local embedding
-    vectorstore.py      # ChromaDB persistent store (supports multiple collections)
+    embeddings.py       # local embedding model (ONNX all-MiniLM-L6-v2)
+    vectorstore.py      # searchable content in Postgres (pgvector)
     tools.py            # agent tool definitions (Slack, Calendar, Sheets)
     agent.py            # multi-turn conversation loop with confirmation gating
     rag.py              # retrieval + Claude prompt + API call (dual-collection)
@@ -234,7 +279,6 @@ company-brain/
     index.html          # multi-turn chat UI with confirm/decline
     skills.html         # skills admin UI
   data/
-    chroma/             # persisted vector database (gitignored)
     skills/             # generated skill documents (markdown + YAML frontmatter)
     .last_synthesis_at  # timestamp tracking for incremental synthesis
 ```
@@ -257,7 +301,7 @@ Available tools:
 
 ## How skill synthesis works
 
-1. Fetches chunks from ChromaDB that were added since the last synthesis run.
+1. Fetches chunks that were added since the last synthesis run.
 2. Batches chunks into groups of 15 and sends each batch to Claude.
 3. Claude extracts any recurring operational procedures as structured JSON.
 4. Each identified procedure is written to `data/skills/{slug}.md` as a draft.
