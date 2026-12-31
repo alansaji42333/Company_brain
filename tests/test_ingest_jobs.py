@@ -198,3 +198,30 @@ def test_async_ingest_503_when_no_redis(monkeypatch, tmp_path):
     assert c.post("/api/ingest/drive", headers=headers).status_code == 503
     assert c.post("/api/ingest/slack", headers=headers).status_code == 503
     assert c.get("/api/ingest/status/job-1", headers=headers).status_code == 503
+
+def test_crashed_job_reports_a_plain_message(monkeypatch):
+    """A job that raised must not hand its exception text to the browser."""
+    import asyncio
+
+    from arq.jobs import JobStatus
+
+    from app import jobs
+
+    class CrashedJob:
+        def __init__(self, job_id, redis):
+            pass
+
+        async def status(self):
+            return JobStatus.complete
+
+        async def result(self):
+            raise RuntimeError("password=hunter2")
+
+    class Pool:
+        async def hget(self, key, field):
+            return {"org_id": b"org1", "user_id": b"user1"}[field]
+
+    monkeypatch.setattr(jobs, "Job", CrashedJob)
+    status = asyncio.run(jobs.get_job_status(Pool(), "j1", user_id="user1", org_id="org1"))
+    assert status["status"] == "complete"
+    assert status["result"] == {"error": "unexpected error. The worker log has the details."}

@@ -78,8 +78,12 @@ async def get_job_status(pool: ArqRedis, job_id: str, user_id: str, org_id: str)
     if status == JobStatus.complete:
         try:
             result = await job.result()
-        except Exception as e:
-            result = {"error": str(e)}
+        except Exception:
+            # The job crashed. Its exception may not survive the trip through
+            # Redis, and can hold internals, so users get a plain message (the
+            # worker has already logged the full error).
+            logger.exception("Job %s (org %s) failed", job_id, org_id)
+            result = {"error": "unexpected error. The worker log has the details."}
     elif status == JobStatus.not_found:
         return None
 
